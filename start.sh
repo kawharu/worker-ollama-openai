@@ -27,6 +27,19 @@ if [ -n "$OLLAMA_MODEL" ]; then
     else
         echo "WARN: startup pull of $OLLAMA_MODEL failed — handler will retry on first request"
     fi
+
+    # Re-register the model under its own name with a real default context.
+    # Ollama's OpenAI-compat endpoint (0.32.x) ignores OLLAMA_CONTEXT_LENGTH
+    # and defaults to num_ctx 2048, which rejects any large prompt; the model
+    # default is the one knob the /v1 routes do honour.
+    NUM_CTX="${OLLAMA_NUM_CTX:-16384}"
+    if printf 'FROM %s\nPARAMETER num_ctx %s\nPARAMETER stop "<|im_end|>"\n' \
+        "$OLLAMA_MODEL" "$NUM_CTX" > /tmp/Modelfile \
+        && ollama create "$OLLAMA_MODEL" -f /tmp/Modelfile; then
+        echo "Model re-registered with default num_ctx $NUM_CTX"
+    else
+        echo "WARN: could not re-register $OLLAMA_MODEL with num_ctx $NUM_CTX — /v1 stays at 2048"
+    fi
 fi
 
 cd /
