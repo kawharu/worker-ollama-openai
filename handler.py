@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import time
 
 import requests
 import runpod
@@ -9,6 +10,16 @@ OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "")
 HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN", "")
 OLLAMA_MODELS_DIR = os.environ.get("OLLAMA_MODELS", "/root/.ollama/models")
+
+# Ollama's OpenAI-compat layer (0.32.x) hard-codes a small context (2048) and
+# ignores both OLLAMA_CONTEXT_LENGTH and model defaults, so OpenAI-shaped
+# requests are translated to the native /api endpoints where options.num_ctx
+# is honoured.
+NUM_CTX = int(
+    os.environ.get("OLLAMA_NUM_CTX")
+    or os.environ.get("OLLAMA_CONTEXT_LENGTH")
+    or 16384
+)
 
 session = requests.Session()
 
@@ -86,15 +97,151 @@ def ensure_model(model):
     response.raise_for_status()
 
 
+# ---------------------------------------------------------------------------
+# RunPod OpenAI passthrough (platform route .../openai/v1/*)
+# ---------------------------------------------------------------------------
+
+def _chat_chunk(completion_id, model, delta, finish_reason=None, usage=None):
+    chunk = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+    if usage:
+        chunk["usage"] = usage
+    return chunk
+
+
+def _ollama_message_to_openai(message):
+    openai_message = {"role": message.get("role", "assistant")}
+    if message.get("content"):
+        openai_message["content"] = message["content"]
+    if message.get("tool_calls"):
+        openai_message["content"] = openai_message.get("content", "")
+        openai_message["tool_calls"] = [
+            {
+                "id": f"call_{index}",
+                "type": "function",
+                "function": {
+                    "name": call.get("function", {}).get("name", ""),
+                    "arguments": call.get("function", {}).get("arguments", "{}"),
+                },
+            }
+            for index, call in enumerate(message["tool_calls"])
+        ]
+    return openai_message
+
+
+def _finish_reason(done_reason, message):
+    if message.get("tool_calls"):
+        return "tool_calls"
+    if done_reason == "length":
+        return "length"
+    return "stop"
+
+
+def _openai_chat_response(ollama_response):
+    """Convert an ollama /api/chat response to an OpenAI chat.completion."""
+    message = ollama_response.get("message", {})
+    done_reason = ollama_response.get("done_reason", "stop")
+    prompt_tokens = ollama_response.get("prompt_eval_count", 0) or 0
+    completion_tokens = ollama_response.get("eval_count", 0) or 0
+    return {
+        "id": f"chatcmpl-{int(time.time() * 1000) % 10**12}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": ollama_response.get("model", DEFAULT_MODEL),
+        "choices": [
+            {
+                "index": 0,
+                "message": _ollama_message_to_openai(message),
+                "finish_reason": _finish_reason(done_reason, message),
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+def _openai_completion_response(ollama_response):
+    """Convert an ollama /api/generate response to an OpenAI text completion."""
+    prompt_tokens = ollama_response.get("prompt_eval_count", 0) or 0
+    completion_tokens = ollama_response.get("eval_count", 0) or 0
+    return {
+        "id": f"cmpl-{int(time.time() * 1000) % 10**12}",
+        "object": "text_completion",
+        "created": int(time.time()),
+        "model": ollama_response.get("model", DEFAULT_MODEL),
+        "choices": [
+            {
+                "index": 0,
+                "text": ollama_response.get("response", ""),
+                "finish_reason": "length"
+                if ollama_response.get("done_reason") == "length"
+                else "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+def _to_ollama_chat_payload(openai_input):
+    payload = {
+        "model": openai_input.get("model") or DEFAULT_MODEL,
+        "messages": openai_input.get("messages", []),
+    }
+    options = {"num_ctx": NUM_CTX}
+    for source, destination in (
+        ("max_tokens", "num_predict"),
+        ("max_completion_tokens", "num_predict"),
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("frequency_penalty", "frequency_penalty"),
+        ("presence_penalty", "presence_penalty"),
+        ("seed", "seed"),
+    ):
+        if openai_input.get(source) is not None:
+            options[destination] = openai_input[source]
+    if openai_input.get("stop"):
+        options["stop"] = openai_input["stop"]
+    payload["options"] = options
+    if openai_input.get("tools"):
+        payload["tools"] = openai_input["tools"]
+    if openai_input.get("tool_choice") is not None:
+        payload["tool_choice"] = openai_input["tool_choice"]
+    response_format = openai_input.get("response_format")
+    if response_format and response_format.get("type") == "json_object":
+        payload["format"] = "json"
+    payload["stream"] = bool(openai_input.get("stream"))
+    return payload
+
+
 def _passthrough_openai(job_input):
-    """Forward a RunPod OpenAI-passthrough job to Ollama's OpenAI server.
+    """Serve a RunPod OpenAI-passthrough job.
 
     The platform proxy turns `POST .../openai/v1/chat/completions` into a job
     `{"input": {"openai_route": "/v1/chat/completions", "openai_input": {...}}}`
     and a bare `GET .../openai/v1/models` into
-    `{"input": {"openai_route": "/v1/models"}}`. Ollama serves the same routes
-    natively at 127.0.0.1:11434, so relay the request and yield the response.
-    Only call this when `job_input["openai_route"]` is set.
+    `{"input": {"openai_route": "/v1/models"}}`.
+
+    Chat and completion routes are translated to ollama's native /api/chat and
+    /api/generate (options.num_ctx is honoured there, unlike the /v1 layer);
+    everything else (models, embeddings) is forwarded unchanged.
     """
     route = job_input.get("openai_route")
     openai_input = job_input.get("openai_input")
@@ -102,63 +249,143 @@ def _passthrough_openai(job_input):
         openai_input = {}
 
     method = (job_input.get("method") or ("POST" if openai_input else "GET")).upper()
-    if isinstance(openai_input, dict):
-        if not openai_input.get("model"):
-            openai_input = dict(openai_input)
-            openai_input["model"] = DEFAULT_MODEL
+    if isinstance(openai_input, dict) and not openai_input.get("model"):
+        openai_input = dict(openai_input)
+        openai_input["model"] = DEFAULT_MODEL
 
-    stream = bool(isinstance(openai_input, dict) and openai_input.get("stream"))
+    if route in ("/v1/chat/completions", "/v1/completions"):
+        chat = route == "/v1/chat/completions"
+        model = openai_input.get("model") or DEFAULT_MODEL
+        try:
+            ensure_model(model)
+        except (requests.RequestException, ValueError) as err:
+            yield {"error": f"Failed to pull model '{model}': {err}"}
+            return
+
+        if chat:
+            payload = _to_ollama_chat_payload(openai_input)
+        else:
+            options = {"num_ctx": NUM_CTX}
+            if openai_input.get("max_tokens") is not None:
+                options["num_predict"] = openai_input["max_tokens"]
+            for key in ("temperature", "top_p", "seed"):
+                if openai_input.get(key) is not None:
+                    options[key] = openai_input[key]
+            payload = {
+                "model": model,
+                "prompt": openai_input.get("prompt", ""),
+                "options": options,
+                "stream": bool(openai_input.get("stream")),
+            }
+        native_endpoint = (
+            f"{OLLAMA_BASE_URL}/api/chat" if chat else f"{OLLAMA_BASE_URL}/api/generate"
+        )
+
+        completion_id = f"chatcmpl-{os.urandom(8).hex()}"
+        try:
+            if payload.get("stream"):
+                with session.post(
+                    native_endpoint, json=payload, stream=True, timeout=3600
+                ) as response:
+                    response.raise_for_status()
+                    usage = None
+                    done_reason = "stop"
+                    for raw_line in response.iter_lines():
+                        if not raw_line:
+                            continue
+                        try:
+                            event = json.loads(raw_line)
+                        except ValueError:
+                            continue
+                        if event.get("done"):
+                            usage = {
+                                "prompt_tokens": event.get("prompt_eval_count", 0) or 0,
+                                "completion_tokens": event.get("eval_count", 0) or 0,
+                                "total_tokens": (
+                                    (event.get("prompt_eval_count", 0) or 0)
+                                    + (event.get("eval_count", 0) or 0)
+                                ),
+                            }
+                            done_reason = event.get("done_reason") or "stop"
+                            break
+                        delta = {}
+                        if chat:
+                            content = event.get("message", {}).get("content", "")
+                            if content:
+                                delta = {"content": content}
+                        else:
+                            content = event.get("response", "")
+                            if content:
+                                delta = {"content": content}
+                        if not delta:
+                            continue
+                        yield (
+                            "data: "
+                            + json.dumps(_chat_chunk(completion_id, model, delta))
+                            + "\n\n"
+                        )
+                    yield (
+                        "data: "
+                        + json.dumps(
+                            _chat_chunk(
+                                completion_id,
+                                model,
+                                {},
+                                finish_reason=(
+                                    "length" if done_reason == "length" else "stop"
+                                ),
+                                usage=usage,
+                            )
+                        )
+                        + "\n\n"
+                    )
+                    yield "data: [DONE]\n\n"
+            else:
+                response = session.post(native_endpoint, json=payload, timeout=3600)
+                if response.status_code == 400 and payload.get("tools"):
+                    # Models without a tool-capable chat template (common for
+                    # GGUF conversions) make ollama reject tool-carrying
+                    # requests; retry once without tools so plain chat works.
+                    stripped = {
+                        key: value
+                        for key, value in payload.items()
+                        if key not in ("tools", "tool_choice")
+                    }
+                    response = session.post(native_endpoint, json=stripped, timeout=3600)
+                if not response.ok:
+                    yield {
+                        "error": (
+                            f"Ollama request failed ({route}): {response.status_code} "
+                            f"detail: {response.text[:400]}"
+                        )
+                    }
+                    return
+                ollama_response = response.json()
+                if chat:
+                    yield _openai_chat_response(ollama_response)
+                else:
+                    yield _openai_completion_response(ollama_response)
+        except requests.RequestException as err:
+            yield {"error": f"Ollama request failed ({route}): {err}"}
+        return
+
+    # Everything else (models, embeddings, ...) forwards to ollama's own
+    # OpenAI-compatible routes unchanged.
     url = f"{OLLAMA_BASE_URL}{route}"
     body = None if method == "GET" else openai_input
-
-    def _send(payload):
-        return session.request(method, url, json=payload, stream=stream, timeout=3600)
-
-    def _maybe_strip_tools(response):
-        """Retry once without tools when Ollama rejects a tool-carrying request.
-
-        Models without a tool-capable chat template (common for GGUF
-        conversions) make Ollama answer 400 to any request carrying tools;
-        plain chat should still work through them.
-        """
-        if (
-            response.status_code == 400
-            and isinstance(openai_input, dict)
-            and openai_input.get("tools")
-        ):
-            response.close()
-            stripped = {
-                k: v
-                for k, v in openai_input.items()
-                if k not in ("tools", "tool_choice")
-            }
-            return _send(stripped)
-        return response
-
     try:
-        response = _maybe_strip_tools(_send(body))
-        if stream:
-            try:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if line:
-                        # SSE events must be framed with a blank line; the
-                        # platform proxy concatenates yields verbatim.
-                        yield line.decode("utf-8") + "\n\n"
-            finally:
-                response.close()
-        else:
-            if not response.ok:
-                yield {
-                    "error": (
-                        f"Ollama OpenAI request failed ({route}): {response.status_code} "
-                        f"detail: {response.text[:400]}"
-                    )
-                }
-                return
-            yield response.json()
+        response = session.request(method, url, json=body, timeout=3600)
+        if not response.ok:
+            yield {
+                "error": (
+                    f"Ollama request failed ({route}): {response.status_code} "
+                    f"detail: {response.text[:400]}"
+                )
+            }
+            return
+        yield response.json()
     except requests.RequestException as err:
-        yield {"error": f"Ollama OpenAI request failed ({route}): {err}"}
+        yield {"error": f"Ollama request failed ({route}): {err}"}
 
 
 def handler(job):
