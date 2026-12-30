@@ -228,6 +228,11 @@ def _to_ollama_chat_payload(openai_input):
     if response_format and response_format.get("type") == "json_object":
         payload["format"] = "json"
     payload["stream"] = bool(openai_input.get("stream"))
+    model_id = openai_input.get("model") or ""
+    if "Qwen3" in model_id or "RootMonsteR" in model_id:
+        # Qwen3 thinking burns the output budget before replying and returns
+        # empty content in tool loops; disable it for the Hermes endpoint.
+        payload["think"] = False
     return payload
 
 
