@@ -284,9 +284,24 @@ def _passthrough_openai(job_input):
         completion_id = f"chatcmpl-{os.urandom(8).hex()}"
         try:
             if payload.get("stream"):
-                with session.post(
+                response = session.post(
                     native_endpoint, json=payload, stream=True, timeout=3600
-                ) as response:
+                )
+                if response.status_code == 400 and payload.get("tools"):
+                    # Same tool-strip as the non-stream path, but a retry has
+                    # to happen before the first byte (mid-stream there's no
+                    # way to recover), so on stream a 400 with tools = retry
+                    # once without tools; models that support tools keep them.
+                    response.close()
+                    stripped = {
+                        key: value
+                        for key, value in payload.items()
+                        if key not in ("tools", "tool_choice")
+                    }
+                    response = session.post(
+                        native_endpoint, json=stripped, stream=True, timeout=3600
+                    )
+                try:
                     response.raise_for_status()
                     usage = None
                     done_reason = "stop"
@@ -340,6 +355,8 @@ def _passthrough_openai(job_input):
                         + "\n\n"
                     )
                     yield "data: [DONE]\n\n"
+                finally:
+                    response.close()
             else:
                 response = session.post(native_endpoint, json=payload, timeout=3600)
                 if response.status_code == 400 and payload.get("tools"):
