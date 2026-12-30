@@ -111,16 +111,50 @@ def _passthrough_openai(job_input):
     url = f"{OLLAMA_BASE_URL}{route}"
     body = None if method == "GET" else openai_input
 
+    def _send(payload):
+        return session.request(method, url, json=payload, stream=stream, timeout=3600)
+
+    def _maybe_strip_tools(response):
+        """Retry once without tools when Ollama rejects a tool-carrying request.
+
+        Models without a tool-capable chat template (common for GGUF
+        conversions) make Ollama answer 400 to any request carrying tools;
+        plain chat should still work through them.
+        """
+        if (
+            response.status_code == 400
+            and isinstance(openai_input, dict)
+            and openai_input.get("tools")
+        ):
+            response.close()
+            stripped = {
+                k: v
+                for k, v in openai_input.items()
+                if k not in ("tools", "tool_choice")
+            }
+            return _send(stripped)
+        return response
+
     try:
+        response = _maybe_strip_tools(_send(body))
         if stream:
-            with session.request(method, url, json=body, stream=True, timeout=3600) as response:
+            try:
                 response.raise_for_status()
                 for line in response.iter_lines():
                     if line:
-                        yield line.decode("utf-8")
+                        # SSE events must be framed with a blank line; the
+                        # platform proxy concatenates yields verbatim.
+                        yield line.decode("utf-8") + "\n\n"
+            finally:
+                response.close()
         else:
-            response = session.request(method, url, json=body, timeout=3600)
-            response.raise_for_status()
+            if not response.ok:
+                yield {
+                    "error": f"Ollama OpenAI request failed ({route}): {response.status_code}",
+                    "status_code": response.status_code,
+                    "detail": response.text[:800],
+                }
+                return
             yield response.json()
     except requests.RequestException as err:
         yield {"error": f"Ollama OpenAI request failed ({route}): {err}"}
