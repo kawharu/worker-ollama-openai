@@ -150,9 +150,10 @@ def _passthrough_openai(job_input):
         else:
             if not response.ok:
                 yield {
-                    "error": f"Ollama OpenAI request failed ({route}): {response.status_code}",
-                    "status_code": response.status_code,
-                    "detail": response.text[:800],
+                    "error": (
+                        f"Ollama OpenAI request failed ({route}): {response.status_code} "
+                        f"detail: {response.text[:400]}"
+                    )
                 }
                 return
             yield response.json()
